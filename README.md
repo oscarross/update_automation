@@ -53,6 +53,7 @@ Interactive terminal UI (Python 3, stdlib `curses`, no dependencies):
 ```bash
 ./update_tui.py          # manage real updates
 ./update_tui.py --demo   # try the UI with fake tasks
+./update_tui.py --justification-key z  # use z instead of J to edit justification
 ```
 
 One entry per group - **Mac** (App Store + softwareupdate), **Brew** (update, upgrade,
@@ -64,5 +65,24 @@ progress, an overall progress bar and a live log.
 
 Keys: `↑/↓` move, `space` toggle group, `a`/`n` select all/none, `Enter` run selected,
 `c` list outdated for the highlighted group, `x` stop, `PgUp/PgDn` scroll log, `q` quit.
+Press uppercase `J` (or the key set with `--justification-key KEY`) while idle to
+edit the **Justification** field above the groups. The configured key is shown in
+the field label; it must be a single printable non-whitespace character and cannot
+conflict with another TUI action (`j`, `k`, `a`, `n`, `r`, `c`, `x`, `q`).
+To edit the value,
+type or use Backspace, then Enter to save or Esc to cancel. Its initial value is
+`need for work`; saving an empty value disables automatic replies. Changes apply
+only to the current TUI session.
 Groups whose tools are not installed are shown as `missing` and cannot be selected;
 individual missing steps (e.g. `mas`) are skipped.
+
+During `mas upgrade`, Brew cask upgrades and forced-install retries, the TUI uses the macOS
+`script` utility to provide an interactive terminal. A standalone `Justification:`
+prompt is automatically answered with the configured justification, even without a trailing
+newline. This does not supply passwords or answer other authorization prompts;
+use `x` to stop if another prompt blocks the update. Other commands remain
+noninteractive. Basic ANSI foreground colours and bold/dim text are rendered in
+the log instead of displaying raw escape sequences.
+Progress bars that redraw using carriage returns or ANSI column resets update a
+single log entry. Long lines are clipped inside the log frame, including wide
+Unicode characters.
