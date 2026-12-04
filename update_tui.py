@@ -7,7 +7,9 @@ Keys:
   ↑/↓ j/k   move          space  toggle group     a / n  select all / none
   Enter / r run selected  c      list outdated    x      stop running update
   PgUp/PgDn scroll log    q      quit
+  J         edit justification (before running; configurable with --justification-key)
 """
+import argparse
 import curses
 import os
 import queue
@@ -24,6 +26,7 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 # Harmless warnings printed by every gem command when two copies of a default gem
 # (e.g. rdoc bundled with Homebrew Ruby and a newer one from `gem update`) are loaded.
 GEM_NOISE = re.compile(r"/gems/.*: warning: (already initialized constant|previous definition of) ")
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 @dataclass
@@ -196,12 +199,17 @@ class Runner:
         self.stop_flag = False
         self.sudo_ok = True
         self.cache = {}
+        self.justification = "need for work"
 
     @property
     def busy(self):
         return self.thread is not None and self.thread.is_alive()
 
     def _stream(self, cmd):
+        tool = os.path.basename(cmd[0])
+        if (tool == "brew" and "--cask" in cmd and cmd[1] in ("upgrade", "install")) or \
+                (tool == "mas" and cmd[1:] == ["upgrade"]):
+            return self._stream_interactive(cmd)
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL, text=True, errors="replace",
                                      start_new_session=True)
@@ -211,6 +219,77 @@ class Runner:
                 continue
             self.log.put(line.rstrip("\r\n").split("\r")[-1].expandtabs(4))
         return self.proc.wait()
+
+    def _stream_interactive(self, cmd):
+        # macOS script supplies a controlling terminal for nested sudo prompts.
+        with subprocess.Popen(["/usr/bin/script", "-q", "/dev/null", *cmd],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, errors="replace",
+                              start_new_session=True) as proc:
+            self.proc = proc
+            proc.stdout.reconfigure(newline="")
+            pending = ""
+            escape = ""
+            carriage_return = False
+            live = False
+
+            def flush(progress=False, newline=False):
+                nonlocal pending, live
+                if pending or (newline and not live):
+                    prefix = "\x00live" if progress or live else ""
+                    self.log.put(prefix + pending.expandtabs(4))
+                pending = ""
+                if live and not progress:
+                    self.log.put("\x00endlive")
+                live = progress
+
+            for char in iter(lambda: proc.stdout.read(1), ""):
+                # CRLF ends a line; a bare CR starts a progress redraw.
+                if carriage_return:
+                    carriage_return = False
+                    if char != "\n":
+                        flush(progress=True)
+                if escape:
+                    escape += char
+                    if ANSI_ESCAPE.fullmatch(escape):
+                        if escape in ("\x1b[G", "\x1b[0G", "\x1b[1G", "\x1b[2K"):
+                            flush(progress=True)
+                        elif escape.endswith("m"):
+                            pending += escape
+                        escape = ""
+                    elif len(escape) == 2 and char != "[":
+                        escape = ""
+                    continue
+                if char == "\x1b":
+                    escape = char
+                    continue
+                if char == "\r":
+                    carriage_return = True
+                    continue
+                if char == "\n":
+                    flush(newline=True)
+                    continue
+                if char == "\b":
+                    pending = pending[:-1]
+                    continue
+                if not char.isprintable() and char != "\t":
+                    continue
+                pending += char
+                if char == ":" and ANSI_ESCAPE.sub("", pending).strip() == "Justification:" \
+                        and not self.stop_flag:
+                    flush()
+                    if not self.justification:
+                        self.log.put("\x00warn⚠ automatic justification disabled; press x to stop")
+                        continue
+                    try:
+                        proc.stdin.write(self.justification + "\n")
+                        proc.stdin.flush()
+                    except BrokenPipeError as e:
+                        self.log.put(f"\x00err✖ could not send justification: {e}")
+                    else:
+                        self.log.put(f"• Automatically sent justification: {self.justification}")
+            flush()
+            return proc.wait()
 
     def run(self, groups):
         def work():
@@ -306,17 +385,61 @@ BADGE = {  # status -> (symbol, colour)
 }
 LOG_STYLES = {"head": (C_ACCENT, curses.A_BOLD), "step": (C_WARN, 0), "err": (C_ERR, curses.A_BOLD),
               "warn": (C_WARN, 0), "ok": (C_OK, curses.A_BOLD)}
+ANSI_COLOURS = (curses.COLOR_BLACK, curses.COLOR_RED, curses.COLOR_GREEN, curses.COLOR_YELLOW,
+                curses.COLOR_BLUE, curses.COLOR_MAGENTA, curses.COLOR_CYAN, curses.COLOR_WHITE)
+
+
+def log_spans(text, default):
+    """Translate basic ANSI foreground colours and emphasis into curses styles."""
+    colour, attr = default
+    start = 0
+    for match in ANSI_ESCAPE.finditer(text):
+        if match.start() > start:
+            yield text[start:match.start()], (colour, attr)
+        start = match.end()
+        if not match.group().endswith("m"):
+            continue
+        params = match.group()[2:-1].split(";")
+        if any(p and not p.isdecimal() for p in params):
+            continue
+        codes = [int(p or "0") for p in params]
+        # Ignore unsupported SGR sequences as a unit (e.g. RGB colour parameters).
+        if any(c not in (0, 1, 2, 22, 39) and not 30 <= c <= 37 and not 90 <= c <= 97
+               for c in codes):
+            continue
+        for code in codes:
+            if code == 0:
+                colour, attr = default
+            elif code == 1:
+                attr |= curses.A_BOLD
+            elif code == 2:
+                attr |= curses.A_DIM
+            elif code == 22:
+                attr &= ~(curses.A_BOLD | curses.A_DIM)
+            elif code == 39:
+                colour = default[0]
+            elif 30 <= code <= 37:
+                colour = 7 + code - 30
+            elif 90 <= code <= 97:
+                colour = 7 + code - 90
+                attr |= curses.A_BOLD
+    if start < len(text):
+        yield text[start:], (colour, attr)
 
 
 class App:
-    def __init__(self, scr, groups):
+    def __init__(self, scr, groups, justification_key="J"):
         self.scr = scr
         self.groups = groups
         self.cur = 0
         self.log_q = queue.Queue()
         self.lines = []  # (text, (colour, attr))
+        self.live_log = False
         self.scroll = 0  # lines up from the bottom
         self.runner = Runner(self.log_q)
+        self.justification_key = justification_key
+        self.editing_justification = False
+        self.justification_input = ""
         try:
             curses.curs_set(0)
         except curses.error:
@@ -331,6 +454,8 @@ class App:
                              (C_TITLE, curses.COLOR_BLACK, curses.COLOR_CYAN),
                              (C_KEY, curses.COLOR_BLACK, curses.COLOR_WHITE)):
             curses.init_pair(pair, fg, bg)
+        for pair, fg in enumerate(ANSI_COLOURS, 7):
+            curses.init_pair(pair, fg, -1)
         scr.timeout(100)
 
     def col(self, c, extra=0):
@@ -342,11 +467,21 @@ class App:
                 msg = self.log_q.get_nowait()
             except queue.Empty:
                 return
+            if msg == "\x00endlive":
+                self.live_log = False
+                continue
+            progress = msg.startswith("\x00live")
+            if progress:
+                msg = msg[len("\x00live"):]
             style = (0, 0)
             if msg.startswith("\x00"):
                 tag = next(t for t in LOG_STYLES if msg[1:].startswith(t))
                 msg, style = msg[1 + len(tag):], LOG_STYLES[tag]
-            self.lines.append((msg, style))
+            if progress and self.live_log and self.lines:
+                self.lines[-1] = (msg, style)
+            else:
+                self.lines.append((msg, style))
+            self.live_log = progress
             del self.lines[:-5000]
 
     def put(self, y, x, text, attr=0):
@@ -356,6 +491,18 @@ class App:
                 self.scr.addnstr(y, x, text, w - x - 1, attr)
             except curses.error:
                 pass
+
+    def put_log(self, y, text, style):
+        width = self.scr.getmaxyx()[1] - 5
+        if width <= 0:
+            return
+        line = self.scr.derwin(1, width, y, 3)
+        for span, (colour, attr) in log_spans(text, style):
+            try:
+                line.addstr(span, self.col(colour, attr))
+            except curses.error:
+                # A one-row window clips at the frame, including wide glyphs.
+                break
 
     def box(self, y, x, bh, bw, title="", attr=0):
         attr = attr or self.col(C_ACCENT, curses.A_DIM)
@@ -389,6 +536,13 @@ class App:
         self.put(0, 0, " ⟳  Update Manager".ljust(w - 1), self.col(C_TITLE, curses.A_BOLD))
         right = "demo mode " if "--demo" in sys.argv else ""
         self.put(0, w - 1 - len(right), right, self.col(C_TITLE))
+        if self.editing_justification:
+            label = " Justification (Enter: save, Esc: cancel): "
+            value = self.justification_input + "_"
+        else:
+            label = f" Justification [{self.justification_key}]: "
+            value = self.runner.justification or "(automatic reply disabled)"
+        self.put(1, 0, label + value[-max(1, w - len(label) - 2):], self.col(C_ACCENT))
 
         # groups panel
         ph = len(self.groups) * 3 + 2
@@ -443,7 +597,7 @@ class App:
             avail = lh - 2
             end = len(self.lines) - self.scroll
             for k, (text, (c, a)) in enumerate(self.lines[max(0, end - avail):end]):
-                self.put(ly + 1 + k, 3, text, self.col(c, a))
+                self.put_log(ly + 1 + k, text, (c, a))
             if not self.lines:
                 self.put(ly + 1, 3, "Select groups with space, then press Enter.", curses.A_DIM)
 
@@ -458,6 +612,17 @@ class App:
             self.put(h - 1, x + len(key) + 2, f" {text}", curses.A_DIM)
             x += len(key) + len(text) + 5
         scr.refresh()
+
+    def handle_justification_key(self, key):
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            self.runner.justification = self.justification_input.strip()
+            self.editing_justification = False
+        elif key == "\x1b":
+            self.editing_justification = False
+        elif key in (curses.KEY_BACKSPACE, "\b", "\x7f"):
+            self.justification_input = self.justification_input[:-1]
+        elif isinstance(key, str) and key.isprintable():
+            self.justification_input += key
 
     def run_selected(self):
         todo = [g for g in self.groups if g.selected and g.available]
@@ -481,7 +646,15 @@ class App:
         while True:
             self.drain()
             self.draw()
-            k = self.scr.getch()
+            try:
+                k = self.scr.get_wch()
+            except curses.error:
+                continue
+            if self.editing_justification:
+                self.handle_justification_key(k)
+                continue
+            if isinstance(k, str):
+                k = ord(k)
             n = len(self.groups)
             if k in (ord("q"), 27):
                 if self.runner.busy:
@@ -510,18 +683,32 @@ class App:
                     self.runner.check(g)
             elif k == ord("x"):
                 self.runner.stop()
+            elif k == ord(self.justification_key) and not self.runner.busy:
+                self.justification_input = self.runner.justification
+                self.editing_justification = True
             elif k == curses.KEY_PPAGE:
                 self.scroll = min(self.scroll + 10, max(0, len(self.lines) - 1))
             elif k == curses.KEY_NPAGE:
                 self.scroll = max(self.scroll - 10, 0)
 
 
+def parse_justification_key(value):
+    if len(value) != 1 or not value.isprintable() or value.isspace():
+        raise argparse.ArgumentTypeError("must be a single printable, non-whitespace character")
+    if value in "jkanrcxq":
+        raise argparse.ArgumentTypeError(f"{value!r} is already assigned to another TUI action")
+    return value
+
+
 def main():
-    if "-h" in sys.argv or "--help" in sys.argv:
-        print(__doc__)
-        return
-    groups = demo_groups() if "--demo" in sys.argv else build_groups()
-    curses.wrapper(lambda scr: App(scr, groups).loop())
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--demo", action="store_true", help="use fake tasks without updating the system")
+    parser.add_argument("--justification-key", type=parse_justification_key, default="J", metavar="KEY",
+                        help="key for editing justification while idle (default: J)")
+    args = parser.parse_args()
+    groups = demo_groups() if args.demo else build_groups()
+    curses.wrapper(lambda scr: App(scr, groups, justification_key=args.justification_key).loop())
 
 
 if __name__ == "__main__":
